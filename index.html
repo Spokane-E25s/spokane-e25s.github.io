@@ -239,6 +239,7 @@ img.trk-link:hover, span.av.trk-link:hover { outline: 2px solid var(--accent); o
   .trk-head .av.lg { width: 56px; height: 56px; }
   .trk-head > .btn { grid-column: 1 / -1; }
 }
+.btn.viz { width: 100%; }
 .trk-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
 .trk-list button { all: unset; box-sizing: border-box; width: 100%; cursor: pointer; display: grid; grid-template-columns: 30px minmax(0, 1fr); gap: 10px; align-items: center; padding: 8px 10px; border-radius: 10px; }
 .trk-list button:hover, .trk-list li.sel button { background: var(--accent-soft); }
@@ -1085,7 +1086,8 @@ function renderSched() {
       h("div", {}, h("button", { class: "btn", text: "Edit my info", onclick: () => setTab("me") }))));
     return;
   }
-  pane.append(h("p", { class: "muted small", style: "margin:0", text: "Tap a line to see who. Nearby means within 75 miles." }));
+  pane.append(h("button", { type: "button", class: "btn viz", onclick: () => trackPerson(myId) }, "Visualize my schedule on the map"),
+    h("p", { class: "muted small", style: "margin:0", text: "Tap a line to see who. Nearby means within 75 miles." }));
   const plural = n => n + " classmate" + (n === 1 ? "" : "s");
   me.blocks.forEach((b, i) => {
     const parts = partsOf(b, i);
@@ -1261,30 +1263,73 @@ function exitTrack() { trackId = null; setView("all"); renderAll(); }
 function renderTrack(g, k) {
   const p = people.find(q => q.id === trackId);
   if (!p) return;
-  const stops = stopsOf(p), R = 12 * k, seen = {};
-  const pos = stops.map(s => { const [x, y] = siteXY(BYID[s.site]); const n = seen[s.site] = (seen[s.site] || 0) + 1; return [x + (n - 1) * 2.3 * R, y]; });
-  for (let s = 0; s < stops.length - 1; s++) {
-    const [ax, ay] = pos[s], [bx, by] = pos[s + 1], dx = bx - ax, dy = by - ay, d = Math.hypot(dx, dy);
+  const stops = stopsOf(p), R = 12 * k;
+  // start each stop at its town, then push apart stops that would overlap (revisits, Seattle-area towns)
+  const nodes = stops.map(s => { const [x, y] = siteXY(BYID[s.site]); return { s, x0: x, y0: y, x, y }; });
+  const seen = {};
+  for (const n of nodes) { const c = seen[n.s.site] = (seen[n.s.site] || 0) + 1; n.x += (c - 1) * 0.5 * R; n.y += (c - 1) * 0.3 * R; }
+  for (let it = 0; it < 150; it++) {
+    for (let i = 0; i < nodes.length; i++) for (let j = i + 1; j < nodes.length; j++) {
+      const a = nodes[i], b = nodes[j];
+      let dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy); const min = 2 * R + 18 * k;
+      if (d >= min) continue;
+      if (d < 0.01) { dx = 1; dy = 0.3; d = Math.hypot(dx, dy); }
+      const push = (min - d) / 2; a.x -= dx / d * push; a.y -= dy / d * push; b.x += dx / d * push; b.y += dy / d * push;
+    }
+    for (const n of nodes) { n.x += (n.x0 - n.x) * 0.015; n.y += (n.y0 - n.y) * 0.015; }
+  }
+  const layerLines = sv("g", {}), layerArrows = sv("g", {}), layerPins = sv("g", {}), layerLabels = sv("g", {});
+  g.append(layerLines, layerArrows, layerPins, layerLabels);
+  // leader lines back to the real town when a stop had to move
+  for (const n of nodes) if (Math.hypot(n.x - n.x0, n.y - n.y0) > R * 0.6) {
+    const ln = sv("line", { class: "leader", x1: n.x0, y1: n.y0, x2: n.x, y2: n.y }); layerLines.append(ln, sv("circle", { class: "anchor", cx: n.x0, cy: n.y0, r: 2.2 * k }));
+  }
+  for (let s = 0; s < nodes.length - 1; s++) {
+    const a = nodes[s], b = nodes[s + 1], dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy);
     if (d < 2 * R + 4 * k) continue;
-    const ux = dx / d, uy = dy / d, sx = ax + ux * (R + 2 * k), sy = ay + uy * (R + 2 * k), ex = bx - ux * (R + 4 * k), ey = by - uy * (R + 4 * k);
+    const ux = dx / d, uy = dy / d, sx = a.x + ux * (R + 2 * k), sy = a.y + uy * (R + 2 * k), ex = b.x - ux * (R + 4 * k), ey = b.y - uy * (R + 4 * k);
     const bend = Math.min(0.18 * d, 60 * k), cx = (sx + ex) / 2 - uy * bend, cy = (sy + ey) / 2 + ux * bend;
     const path = sv("path", { class: "trk-arrow", d: "M" + sx + "," + sy + " Q" + cx + "," + cy + " " + ex + "," + ey, "marker-end": "url(#trkhead)" });
-    path.style.strokeWidth = 2.2 * k + "px"; g.append(path);
+    path.style.strokeWidth = 2.2 * k + "px"; layerArrows.append(path);
   }
-  stops.forEach((s, n) => {
-    const [x, y] = pos[n], c = ROT_COLOR[s.parts[0].x.rot] || ["#9a93ad", "#fff"];
-    const isSel = s.parts.some(q => q.i === selBlock);
-    const grp = sv("g", { class: "trk-stop" + (isSel ? " sel" : ""), tabindex: 0, role: "button", "aria-label": (n + 1) + ": " + stopBlocks(s) + ", " + stopRots(s) + ", " + BYID[s.site].name });
+  const boxes = nodes.map(n => ({ x: n.x - R - 2 * k, y: n.y - R - 2 * k, w: 2 * R + 4 * k, h: 2 * R + 4 * k }));
+  nodes.forEach((n, i) => {
+    const s = n.s, c = ROT_COLOR[s.parts[0].x.rot] || ["#9a93ad", "#fff"], isSel = s.parts.some(q => q.i === selBlock);
+    const grp = sv("g", { class: "trk-stop" + (isSel ? " sel" : ""), tabindex: 0, role: "button", "aria-label": (i + 1) + ": " + stopBlocks(s) + ", " + stopRots(s) + ", " + BYID[s.site].name });
     grp.append(sv("title", {}, stopBlocks(s) + " · " + stopRots(s) + " · " + BYID[s.site].name));
-    if (isSel) { const ring = sv("circle", { class: "trk-ring", cx: x, cy: y, r: R + 3.5 * k }); ring.style.strokeWidth = 3 * k + "px"; grp.append(ring); }
-    const disc = sv("circle", { cx: x, cy: y, r: R, fill: c[0] }); disc.style.stroke = "var(--surface)"; disc.style.strokeWidth = 2 * k + "px";
-    grp.append(disc, fs(sv("text", { class: "trk-num", x, y, fill: c[1] }, n + 1), 11 * k));
+    if (isSel) { const ring = sv("circle", { class: "trk-ring", cx: n.x, cy: n.y, r: R + 3.5 * k }); ring.style.strokeWidth = 3 * k + "px"; grp.append(ring); }
+    const disc = sv("circle", { cx: n.x, cy: n.y, r: R, fill: c[0] }); disc.style.stroke = "var(--surface)"; disc.style.strokeWidth = 2 * k + "px";
+    grp.append(disc, fs(sv("text", { class: "trk-num", x: n.x, y: n.y, fill: c[1] }, i + 1), 11 * k));
     const go = () => goBlock(s.parts[0].i);
     grp.addEventListener("click", go);
     grp.addEventListener("keydown", e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); go(); } });
-    g.append(grp);
-    const lb = fs(sv("text", { class: "sitelabel", x: x + R + 4 * k, y: y + 4 * k }, stopBlocks(s) + " · " + BYID[s.site].name), 11 * k);
-    lb.style.strokeWidth = 3 * k + "px"; g.append(lb);
+    layerPins.append(grp);
+  });
+  // labels: try spots around each stop, then further out with a short line, never overlapping another label or stop
+  const hit = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+  const [vx, vy, vw, vh] = VIEWS[view];
+  nodes.forEach((n, i) => {
+    const lb = fs(sv("text", { class: "sitelabel" }, stopBlocks(n.s) + " · " + BYID[n.s.site].name), 11 * k);
+    lb.style.strokeWidth = 3 * k + "px"; layerLabels.append(lb);
+    const bb = lb.getBBox(), w = bb.width || 80 * k, hgt = 13 * k, gap = 4 * k;
+    const tries = [];
+    for (const step of [0, 1, 2, 3, 4, 5, 6]) {
+      const off = step * (hgt + 2 * k);
+      tries.push([n.x + R + gap, n.y - hgt / 2 - off], [n.x + R + gap, n.y - hgt / 2 + off], [n.x - R - gap - w, n.y - hgt / 2 - off], [n.x - R - gap - w, n.y - hgt / 2 + off]);
+      if (step === 0) tries.push([n.x - w / 2, n.y - R - gap - hgt], [n.x - w / 2, n.y + R + gap]);
+    }
+    let spot = null;
+    for (const [x, y] of tries) {
+      const r = { x, y, w, h: hgt };
+      if (x < vx || x + w > vx + vw || y < vy || y + hgt > vy + vh) continue;
+      if (boxes.some(b => hit(r, b))) continue;
+      spot = r; break;
+    }
+    if (!spot) spot = { x: n.x + R + gap, y: n.y - hgt / 2, w, h: hgt };
+    boxes.push(spot);
+    lb.setAttribute("x", spot.x); lb.setAttribute("y", spot.y + hgt * 0.78);
+    const far = Math.abs(spot.y + hgt / 2 - n.y) > hgt;
+    if (far) { const lx = spot.x > n.x ? spot.x - 1 * k : spot.x + w + 1 * k; layerLabels.prepend(sv("line", { class: "leader", x1: n.x, y1: n.y, x2: lx, y2: spot.y + hgt / 2 })); }
   });
 }
 function renderTrackPane(pane) {
