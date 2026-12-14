@@ -218,6 +218,8 @@ details.grp .person .av { width: 36px; height: 36px; font-size: 13px; }
   details.grp .person > span:last-child { grid-column: 2; text-align: left !important; display: flex; align-items: center; gap: 8px; }
   details.grp .person > span:last-child br { display: none; }
 }
+.roster { display: grid; gap: 10px; margin-top: 8px; padding-top: 16px; border-top: 2px solid var(--line); }
+.roster textarea { font: 14px/1.5 ui-monospace, Menlo, monospace; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; width: 100%; resize: vertical; }
 .grp-none { margin: 0; padding: 10px 14px; border: 1px dashed var(--line); border-radius: 12px; color: var(--muted); font-size: 14px; }
 .sblk .lab { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
 .sblk .lab .sitebtn { font-family: var(--display); font-size: 19px; font-weight: 600; }
@@ -273,7 +275,7 @@ details.town summary .n { font-size: 13px; color: var(--muted); white-space: now
 .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 </style>
     <aside class="card panel">
-      <div class="tabs" role="tablist">
+      <div class="tabs" role="tablist" id="tabsRow">
         <button class="tab" role="tab" id="tab-block" aria-selected="true">This block</button>
         <button class="tab" role="tab" id="tab-class" aria-selected="false">Classmates</button>
         <button class="tab" role="tab" id="tab-sched" aria-selected="false">My schedule</button>
@@ -497,6 +499,8 @@ const isUW = email => /@uw\.edu$/i.test(email || "");
 
 // ---------- state ----------
 let db = null, myId = null, myEmail = "", isOwner = false, unsub = null;
+let roster = null, isStudent = false, unsubRoster = null, rosterMsg = "", rosterKind = "";
+let contacts = new Map(), unsubContacts = null, migrated = false;
 let people = [];
 let selBlock = 0, selSites = null, tab = "block", classQuery = "", classView = "list";
 let draft = null, dirty = false, saving = false, statusMsg = "", statusKind = "", removing = null;
@@ -518,7 +522,7 @@ function cleanPerson(id, d) {
     const b = Array.isArray(d.blocks) && d.blocks[i] && typeof d.blocks[i] === "object" ? d.blocks[i] : {};
     blocks.push(Object.assign(cleanHalf(b), { split: d.tw === true && b.split === true, b2: cleanHalf(b.b2) }));
   }
-  return { id, name: str(d.name, 60) || "Unnamed classmate", phone: str(d.phone, 30), photo, tw: d.tw === true, blocks };
+  return { id, name: str(d.name, 60) || "Unnamed classmate", phone: "", legacyPhone: str(d.phone, 30), photo, tw: d.tw === true, blocks };
 }
 
 // ---------- sign-in gate ----------
@@ -558,15 +562,69 @@ function showWrongAccount(email) {
 }
 function leaveApp() {
   if (unsub) { unsub(); unsub = null; }
+  if (unsubRoster) { unsubRoster(); unsubRoster = null; }
+  if (unsubContacts) { unsubContacts(); unsubContacts = null; }
+  contacts = new Map(); migrated = false;
+  roster = null; isStudent = false;
   people = []; draft = null; dirty = false; myId = null; isOwner = false;
   $("app").hidden = true; $("gate").hidden = false;
 }
 $("lockBtn").addEventListener("click", () => auth && auth.signOut());
 
 // ---------- app ----------
+// classmates on the roster can edit their own entry; everyone else with a UW account views only
+function applyRole() {
+  $("whoami").textContent = "Signed in as " + myEmail + (isStudent ? "" : " · view only");
+  $("tab-sched").hidden = !isStudent; $("tab-me").hidden = !isStudent;
+  $("tabsRow").style.gridTemplateColumns = "repeat(" + (isStudent ? 4 : 2) + ", minmax(0, 1fr))";
+  if (!isStudent && (tab === "sched" || tab === "me")) setTab("block");
+  // phone numbers live in their own collection that only roster classmates can read
+  if (isStudent && !unsubContacts) {
+    unsubContacts = db.collection("contacts").onSnapshot(snap => {
+      contacts = new Map(snap.docs.filter(d => d.exists).map(d => [d.id, String((d.data() || {}).phone || "").slice(0, 30)]));
+      applyPhones(); if (!dirty) draft = null; renderAll();
+    }, () => {});
+  } else if (!isStudent && unsubContacts) { unsubContacts(); unsubContacts = null; contacts = new Map(); }
+  applyPhones();
+}
+function applyPhones() { for (const p of people) p.phone = isStudent ? (contacts.has(p.id) ? contacts.get(p.id) : p.legacyPhone) : ""; }
+// move a phone saved by an older version of the site out of the public profile
+async function migratePhone(raw) {
+  migrated = true;
+  try {
+    if (!contacts.has(myId) && raw.phone) await db.collection("contacts").doc(myId).set({ phone: String(raw.phone).slice(0, 30), updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+    const clean = {}; for (const k of ["name", "photo", "tw", "blocks"]) if (k in raw) clean[k] = raw[k];
+    clean.updatedAt = firebase.firestore.FieldValue.serverTimestamp();
+    await db.collection("people").doc(myId).set(clean);
+  } catch (_) {}
+}
+function rosterEditor() {
+  const list = roster ? [...roster].sort() : [];
+  const ta = h("textarea", { id: "rosterBox", rows: 8, spellcheck: "false", placeholder: "netid1@uw.edu\nnetid2@uw.edu" });
+  ta.value = list.join("\n");
+  const st = h("p", { class: "status " + rosterKind, role: "status", text: rosterMsg });
+  const btn = h("button", { type: "button", class: "btn", text: "Save roster" });
+  btn.addEventListener("click", async () => {
+    const raw = ta.value.split(/[\s,;]+/).map(s => s.trim().toLowerCase()).filter(Boolean);
+    const bad = raw.filter(e => !/^[a-z0-9._%+-]+@uw\.edu$/.test(e));
+    if (bad.length) { rosterMsg = "These aren't UW emails: " + bad.slice(0, 5).join(", ") + (bad.length > 5 ? "…" : ""); rosterKind = "err"; st.textContent = rosterMsg; st.className = "status err"; return; }
+    const emails = [...new Set(raw)].sort();
+    btn.disabled = true;
+    try {
+      await db.doc("config/roster").set({ emails, updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+      rosterMsg = "Saved. " + emails.length + " classmate" + (emails.length === 1 ? "" : "s") + " can add schedules."; rosterKind = "ok";
+    } catch (e) { rosterMsg = "Couldn't save the roster. Check that the latest security rules are published in Firebase."; rosterKind = "err"; }
+    btn.disabled = false;
+    const live = document.querySelector(".roster .status") || st; live.textContent = rosterMsg; live.className = "status " + rosterKind;
+  });
+  return h("section", { class: "roster" },
+    h("h3", { text: "Class roster (only you see this)" }),
+    h("p", { class: "muted small", style: "margin:0", text: "UW emails of classmates who can add and edit their own schedule, one per line. Anyone else who signs in with a UW account, like faculty, can view the map but can't add anything. You're always allowed." }),
+    h("label", { class: "f", for: "rosterBox" }, list.length + " on the roster", ta),
+    h("div", { class: "row" }, btn), st);
+}
 function enterApp() {
   $("gate").hidden = true; $("app").hidden = false;
-  $("whoami").textContent = "Signed in as " + myEmail;
   const t = todayISO();
   const cur = BLOCKS.findIndex(b => b[1] >= t);
   selBlock = cur < 0 ? NB - 1 : cur;
@@ -574,6 +632,9 @@ function enterApp() {
   if (unsub) unsub();
   unsub = db.collection("people").onSnapshot(snap => {
     people = snap.docs.filter(d => d.exists).map(d => cleanPerson(d.id, d.data() || {})).sort((a, b) => a.name.localeCompare(b.name));
+    applyPhones();
+    const mineRaw = snap.docs.find(d => d.id === myId);
+    if (mineRaw && isStudent && !migrated && "phone" in (mineRaw.data() || {})) migratePhone(mineRaw.data());
     if (!dirty) draft = null;
     renderAll();
   }, err => {
@@ -755,7 +816,7 @@ function renderBlockPane() {
     pane.append(h("div", { class: "empty" },
       h("h3", { text: people.length ? "No one placed in " + BNAME[selBlock] + " yet" : "No one has added their schedule yet" }),
       h("p", { class: "muted", text: people.length ? "Try another block, or nudge the group chat." : "Add your photo, number and blocks, and your pin shows up for the whole class." }),
-      h("div", {}, h("button", { class: "btn", text: "Add my schedule", onclick: () => setTab("me") }))));
+      isStudent ? h("div", {}, h("button", { class: "btn", text: "Add my schedule", onclick: () => setTab("me") })) : null));
     return;
   }
   const by = {};
@@ -800,7 +861,7 @@ function renderClassPane() {
         : h("button", { class: "linkbtn", style: "color:var(--warn)", text: "Remove", onclick: () => { removing = p.id; renderClassPane(); } }));
       list.append(h("div", { class: "mate" },
         h("div", { class: "matehead" }, avatar(p, true), h("div", {}, h("div", { class: "nm" }, p.name, p.tw ? h("span", { class: "chip", style: "margin-left:8px", text: "TRUST/WRITE" }) : null),
-          p.phone ? h("div", { class: "row" }, h("span", { class: "phone", text: p.phone }), copyBtn(p.phone)) : h("div", { class: "muted small", text: "No phone added" }))),
+          p.phone ? h("div", { class: "row" }, h("span", { class: "phone", text: p.phone }), copyBtn(p.phone)) : isStudent ? h("div", { class: "muted small", text: "No phone added" }) : null)),
         h("dl", { class: "sched" }, p.blocks.flatMap((b, i) => [h("dt", { text: BNAME[i] }),
           h("dd", {}, partsOf(b, i).map(x => h("div", { text: (x.when ? x.when + ": " : "") + (x.site || x.rot ? [ROT_NAME[x.rot], siteName(x.site) + (x.place ? " – " + x.place : "")].filter(Boolean).join(" · ") : "—") })))])),
         actions.length ? h("div", { class: "row" }, actions) : null));
@@ -809,7 +870,7 @@ function renderClassPane() {
   renderList();
 }
 async function removePerson(id) {
-  try { await db.collection("people").doc(id).delete(); removing = null; } catch (_) { removing = null; }
+  try { await db.collection("people").doc(id).delete(); await db.collection("contacts").doc(id).delete().catch(() => {}); removing = null; } catch (_) { removing = null; }
   renderClassPane();
 }
 
@@ -909,7 +970,7 @@ function renderMe() {
       draft.photo ? h("button", { type: "button", class: "linkbtn", text: "Remove", onclick: () => { draft.photo = ""; dirty = true; renderMe(); } }) : null, file)),
     pst,
     h("label", { class: "f", for: "name" }, "Name", h("input", { type: "text", id: "name", maxlength: 60, autocomplete: "name", placeholder: "First and last", value: draft.name, oninput: e => { draft.name = e.target.value; dirty = true; } })),
-    h("label", { class: "f", for: "phone" }, "Phone", h("input", { type: "tel", id: "phone", maxlength: 30, autocomplete: "tel", placeholder: "(509) 555-0123", value: draft.phone, oninput: e => { draft.phone = e.target.value; dirty = true; } })),
+    h("label", { class: "f", for: "phone" }, h("span", {}, "Phone ", h("span", { style: "font-weight:400", text: "· only classmates on the roster can see it" })), h("input", { type: "tel", id: "phone", maxlength: 30, autocomplete: "tel", placeholder: "(509) 555-0123", value: draft.phone, oninput: e => { draft.phone = e.target.value; dirty = true; } })),
     h("p", { class: "muted small", style: "margin:0", text: "Everyone has 8 blocks: Internal Medicine (pick it for both of its blocks), Surgery, OB-GYN, Pediatrics, Psychiatry, Family Medicine, and a break or elective block, in whatever order you were assigned." }),
     h("label", { class: "check", for: "tw" }, h("input", { type: "checkbox", id: "tw", checked: draft.tw, onchange: e => { draft.tw = e.target.checked; dirty = true; renderMe(); } }),
       "I'm a TRUST or WRITE student (lets you split a block into two 3-week halves)"),
@@ -927,6 +988,7 @@ function renderMe() {
     h("div", { class: "row" }, h("button", { class: "btn", type: "submit", disabled: saving, text: saving ? "Saving…" : "Save" })),
     h("p", { class: "status " + statusKind, role: "status", text: statusMsg }));
   pane.append(form);
+  if (isOwner) pane.append(rosterEditor());
 }
 async function save() {
   const name = draft.name.trim(), phone = draft.phone.trim();
@@ -935,7 +997,8 @@ async function save() {
   if (phone && !/^[0-9+().\-\s]{7,30}$/.test(phone)) return set("That phone number has characters it shouldn't. Use digits, spaces, dashes or parentheses.", "err");
   saving = true; set("", "");
   try {
-    await db.collection("people").doc(myId).set({ name: name.slice(0, 60), phone, photo: draft.photo || "", tw: !!draft.tw,
+    await db.collection("contacts").doc(myId).set({ phone, updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+    await db.collection("people").doc(myId).set({ name: name.slice(0, 60), photo: draft.photo || "", tw: !!draft.tw,
       blocks: draft.blocks.map(b => ({ site: b.site, rot: b.rot, place: (b.place || "").slice(0, 80), split: !!draft.tw && !!b.split, b2: { site: b.b2.site, rot: b.b2.rot, place: (b.b2.place || "").slice(0, 80) } })),
       updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
     saving = false; dirty = false; set("Saved. You're on the map. See who's near you under My schedule.", "ok");
@@ -1051,6 +1114,7 @@ function renderNow() {
     if (i >= 0) head = BNAME[i] + " · day " + (dayDiff(t, BLOCKS[i][0]) + 1) + " of " + (dayDiff(BLOCKS[i][1], BLOCKS[i][0]) + 1) + " · ends " + inDays(dayDiff(BLOCKS[i][1], t));
     else { i = BLOCKS.findIndex(b => b[0] > t); head = "Between blocks · " + BNAME[i] + " starts " + inDays(dayDiff(BLOCKS[i][0], t)); }
   }
+  if (!isStudent) { bar.append(h("div", { class: "now-head", text: head }), h("div", { class: "now-body" }, h("span", { class: "muted", text: "You're viewing as a guest. You can see where everyone is rotating, but only E25 classmates can add schedules." }))); return; }
   const me = people.find(p => p.id === myId);
   const label = (t < BLOCKS[0][0] ? "Your first block" : BLOCKS[i][0] <= t ? "You now" : "You next");
   const body = h("div", { class: "now-body" });
@@ -1145,7 +1209,16 @@ else auth.onAuthStateChanged(user => {
   if (!isUW(user.email) || !user.emailVerified) { leaveApp(); showWrongAccount(user.email || "an unknown account"); return; }
   db = fdb; myId = user.uid; myEmail = user.email;
   isOwner = ADMIN_EMAILS.map(x => x.toLowerCase()).includes(user.email.toLowerCase());
-  enterApp();
+  showGateMessage("Loading…");
+  if (unsubRoster) unsubRoster();
+  let first = true;
+  unsubRoster = db.doc("config/roster").onSnapshot(s => {
+    const list = s.exists && Array.isArray((s.data() || {}).emails) ? s.data().emails : [];
+    roster = new Set(list.map(e => String(e).toLowerCase()));
+    isStudent = isOwner || roster.has(myEmail.toLowerCase());
+    applyRole();
+    if (first) { first = false; enterApp(); } else renderAll();
+  }, () => { roster = new Set(); isStudent = isOwner; applyRole(); if (first) { first = false; enterApp(); } });
 });
 }
 </script>
