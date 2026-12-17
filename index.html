@@ -247,6 +247,10 @@ img.trk-link:hover, span.av.trk-link:hover { outline: 2px solid var(--accent); o
 .trk-list button:focus-visible { outline: 2px solid var(--accent); }
 .trk-n { width: 28px; height: 28px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; font-size: 13px; }
 .trk-txt { display: grid; min-width: 0; }
+.when-tag { display: inline-block; margin-left: 6px; font-size: 11px; font-weight: 700; padding: 0 6px; border-radius: 999px; vertical-align: 1px; }
+.when-tag.w0 { background: var(--accent-soft); color: var(--accent); }
+.when-tag.w1 { background: var(--gold-soft); color: var(--gold); }
+.when-tag.w2 { background: var(--bg); color: var(--muted); border: 1px solid var(--line); }
 .grp-none { margin: 0; padding: 10px 14px; border: 1px dashed var(--line); border-radius: 12px; color: var(--muted); font-size: 14px; }
 .sblk .lab { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
 .sblk .lab .sitebtn { font-family: var(--display); font-size: 19px; font-weight: 600; }
@@ -1070,6 +1074,33 @@ function matchesFor(me, i) {
   for (const e of n.concat(r)) e.both = both.has(e.p.id);
   return { near: n, rot: r };
 }
+// classmates with the same rotation in the same town (or shared-pin area) in any block of the year
+function sameSpotFor(me, i) {
+  const mine = partsOf(me.blocks[i], i).filter(x => BYID[x.site] && x.rot);
+  const out = [];
+  for (const x of mine) {
+    const area = areaIds(x.site)[0];
+    for (const p of people) {
+      if (p.id === me.id) continue;
+      p.blocks.forEach((b, j) => {
+        for (const y of partsOf(b, j)) {
+          if (y.rot !== x.rot || !BYID[y.site] || areaIds(y.site)[0] !== area) continue;
+          if (out.some(e => e.p.id === p.id && e.j === j && e.y.half === y.half)) continue;
+          const sameTime = j === i && (x.half < 0 || y.half < 0 || x.half === y.half);
+          out.push({ p, y, j, when: sameTime ? 0 : (j < i || (j === i && y.half < x.half)) ? -1 : 1 });
+        }
+      });
+    }
+  }
+  return out.sort((a, b) => a.when - b.when || a.j - b.j || a.p.name.localeCompare(b.p.name));
+}
+function spotRow(e) {
+  const tag = e.when === 0 ? "Same time" : e.when < 0 ? "Before you" : "After you";
+  return h("li", { class: "person" }, trackable(avatar(e.p), e.p),
+    h("span", { class: "nm" }, trackable(h("span", { text: e.p.name }), e.p), h("span", { class: "when-tag w" + (e.when + 1), text: tag }),
+      h("span", { class: "meta" }, [BNAME[e.j] + (e.y.when ? " (" + e.y.when + ")" : ""), BYID[e.y.site].name + (e.y.place ? " – " + e.y.place : "")].join(" · "))),
+    e.p.phone ? h("span", { style: "text-align:right" }, h("span", { class: "phone small", text: e.p.phone }), h("br"), copyBtn(e.p.phone)) : h("span"));
+}
 function matchRow(n) {
   const where = n.d < 1 ? "Same town" : n.d < Infinity ? BYID[n.y.site].name + " · " + Math.round(n.d) + " mi" : (siteName(n.y.site) || "Location not set");
   return h("li", { class: "person" + (n.both ? " both" : "") }, trackable(avatar(n.p), n.p),
@@ -1095,14 +1126,14 @@ function renderSched() {
     const m = matchesFor(me, i);
     const placed = parts.some(x => BYID[x.site]);
     const rotNames = [...new Set(parts.map(x => x.rot).filter(Boolean))].map(r => ROT_NAME[r]).join(" / ");
-    const group = (key, list, label, emptyText) => {
+    const group = (key, list, label, emptyText, row, sub) => {
       if (emptyText) return h("p", { class: "grp-none", text: emptyText });
       if (!list.length) return h("p", { class: "grp-none", text: label.replace(/^0 classmates/, "No classmates") + " yet" });
       const det = h("details", { class: "grp" },
         h("summary", {}, h("span", { class: "stack" }, list.slice(0, 4).map(n => avatar(n.p))),
           h("span", { class: "grp-text" }, h("span", { class: "grp-label", text: label }),
-            list.some(n => n.both) && key.endsWith("near") ? h("span", { class: "grp-sub", text: list.filter(n => n.both).length + " also on your rotation" }) : null)),
-        h("ul", { class: "people" }, list.map(matchRow)));
+            sub ? h("span", { class: "grp-sub", text: sub }) : list.some(n => n.both) && key.endsWith("near") ? h("span", { class: "grp-sub", text: list.filter(n => n.both).length + " also on your rotation" }) : null)),
+        h("ul", { class: "people" }, list.map(row || matchRow)));
       det.open = openGroups.has(key);
       det.addEventListener("toggle", () => { det.open ? openGroups.add(key) : openGroups.delete(key); });
       return det;
@@ -1113,7 +1144,17 @@ function renderSched() {
         x.site || x.rot ? [ROT_NAME[x.rot], siteName(x.site) + (x.place ? " – " + x.place : "")].filter(Boolean).join(" · ") : "Not filled in yet")),
       h("div", { class: "grps" },
         group(i + "near", m.near, plural(m.near.length) + " nearby", placed ? "" : "Add a location for this block to see who's nearby."),
-        group(i + "rot", m.rot, plural(m.rot.length) + " also on " + (rotNames || "your rotation"), rotNames ? "" : "Add a rotation for this block to see who else is on it."))));
+        group(i + "rot", m.rot, plural(m.rot.length) + " also on " + (rotNames || "your rotation"), rotNames ? "" : "Add a rotation for this block to see who else is on it."),
+        (() => {
+          const spots = parts.filter(x => BYID[x.site] && x.rot);
+          if (!spots.length) return null;
+          const list = sameSpotFor(me, i);
+          const what = spots.map(x => ROT_NAME[x.rot] + " in " + (AREA_OF[x.site] ? AREA_OF[x.site].name : BYID[x.site].name)).join(" / ");
+          if (!list.length) return h("p", { class: "grp-none", text: "No one else has " + what + " in any block yet" });
+          const ppl = new Set(list.map(e => e.p.id)).size, cnt = w => list.filter(e => e.when === w).length;
+          const sub = [[ -1, "before you"], [0, "same time"], [1, "after you"]].filter(([w]) => cnt(w)).map(([w, s]) => cnt(w) + " " + s).join(" · ");
+          return group(i + "spot", list, plural(ppl) + " with " + what + ", any block", "", spotRow, sub);
+        })())));
   });
 }
 
